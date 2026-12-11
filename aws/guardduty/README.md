@@ -9,8 +9,9 @@ setup in [organizations-infra](https://github.com/Sage-Bionetworks-IT/organizati
 * **auto-enable** (`NEW`) and **protection features**, copied from the us-east-1 organization
   configuration
 
-Both the delegated administrator and membership are per region. The CloudFormation stack only
-deploys the SecurityCentral detector in each region in `guardDutyRegions`.
+Both the delegated administrator and membership are per region. The CloudFormation stack,
+deployed by organizations-infra CI, only creates the SecurityCentral detector in each region in
+`guardDutyRegions`.
 
 **CI does not run this tool.** For when to run it (adding or removing a region, changing
 features, re-enabling an account), see the
@@ -75,7 +76,8 @@ aws sso login --profile Administrator-Organization
 ./guardduty_org.py configure-members --tasks-file $TASKS \
   --profile OrganizationAccountAccessRole-Security-Central --dry-run
 
-# After adding a region to guardDutyRegions and merging (so CI deployed the detector)
+# After adding a region to guardDutyRegions and merging, once organizations-infra CI has
+# deployed the SecurityCentral detector there
 ./guardduty_org.py add-region eu-south-1 --tasks-file $TASKS \
   --management-profile Administrator-Organization \
   --security-profile OrganizationAccountAccessRole-Security-Central --dry-run
@@ -102,9 +104,11 @@ aws sso login --profile Administrator-Organization
   already be in `guardDutyRegions`.
 * **remove-region**: sets auto-enable to `NONE`, then suspends (`StopMonitoringMembers`),
   disassociates and deletes every member in the region, and removes the delegated administrator
-  there. us-east-1 can't be removed. Afterwards, remove the region from `guardDutyRegions` and
-  merge, so CI deletes the detector stack. Suspended member detectors stay in the member
-  accounts, with no GuardDuty charges.
+  there. Each step only gets the accounts the previous step processed. If any account is
+  reported in `UnprocessedAccounts`, the delegated administrator is kept and the run exits 2; fix
+  the cause and re-run (it picks up the remaining members). us-east-1 can't be removed. Afterwards, remove the region from `guardDutyRegions` and
+  merge, so organizations-infra CI deletes the SecurityCentral detector stack. Suspended member
+  detectors stay in the member accounts, with no GuardDuty charges.
 
 ### Exit status
 

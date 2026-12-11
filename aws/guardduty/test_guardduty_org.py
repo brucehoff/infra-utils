@@ -296,6 +296,50 @@ class RemoveRegionTest(unittest.TestCase):
         security.assert_done()
         management.assert_done()
         self.assertEqual(ctx.warnings, 0)
+        self.assertTrue(any(line.startswith("Next:") for line in lines))
+
+    def failed_step_setup(self):
+        security, management = FakeSession(), FakeSession()
+        management.stub("guardduty", "eu-west-1")  # no responses: any admin call fails the test
+        gd = security.stub("guardduty", "eu-west-1")
+        gd.add_response("list_detectors", {"DetectorIds": ["d"]})
+        gd.add_response("update_organization_configuration", {},
+                        {"DetectorId": "d", "AutoEnableOrganizationMembers": "NONE"})
+        gd.add_response("list_members", {"Members": [member(i) for i in range(3)]},
+                        {"DetectorId": "d", "OnlyAssociated": "false"})
+        return security, management, gd, [f"{i:012d}" for i in range(3)]
+
+    def assert_kept_admin(self, security, management, ctx, lines):
+        security.assert_done()
+        management.assert_done()
+        self.assertEqual(ctx.warnings, 2)  # the unprocessed account, then the summary
+        self.assertTrue(any("keeping SecurityCentralAccount as the delegated administrator" in line
+                            for line in lines))
+        self.assertFalse(any(line.startswith("Next:") for line in lines))
+
+    def test_failed_suspension_skips_later_steps_and_keeps_admin(self):
+        security, management, gd, ids = self.failed_step_setup()
+        gd.add_response("stop_monitoring_members", {"UnprocessedAccounts": [{"AccountId": ids[1], "Result": "nope"}]},
+                        {"DetectorId": "d", "AccountIds": ids})
+        ok = [ids[0], ids[2]]
+        gd.add_response("disassociate_members", {"UnprocessedAccounts": []}, {"DetectorId": "d", "AccountIds": ok})
+        gd.add_response("delete_members", {"UnprocessedAccounts": []}, {"DetectorId": "d", "AccountIds": ok})
+
+        lines, ctx = quiet()
+        g.remove_region(security, management, "eu-west-1", ctx)
+        self.assert_kept_admin(security, management, ctx, lines)
+
+    def test_failed_disassociation_skips_deletion_and_keeps_admin(self):
+        security, management, gd, ids = self.failed_step_setup()
+        gd.add_response("stop_monitoring_members", {"UnprocessedAccounts": []}, {"DetectorId": "d", "AccountIds": ids})
+        gd.add_response("disassociate_members", {"UnprocessedAccounts": [{"AccountId": ids[0], "Result": "nope"}]},
+                        {"DetectorId": "d", "AccountIds": ids})
+        gd.add_response("delete_members", {"UnprocessedAccounts": []},
+                        {"DetectorId": "d", "AccountIds": ids[1:]})
+
+        lines, ctx = quiet()
+        g.remove_region(security, management, "eu-west-1", ctx)
+        self.assert_kept_admin(security, management, ctx, lines)
 
 
 class CliTest(unittest.TestCase):

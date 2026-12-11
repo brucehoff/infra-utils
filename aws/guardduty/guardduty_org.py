@@ -39,8 +39,8 @@ import boto3
 import yaml
 from botocore.exceptions import BotoCoreError, ClientError
 
-MANAGEMENT_ACCOUNT_ID = "531805629419"
-SECURITY_CENTRAL_ACCOUNT_ID = "140124849929"  # GuardDuty delegated administrator
+MANAGEMENT_ACCOUNT_ID = "531805629419" # NIH-Awd.SageBase.NCI.STRIDES.Master
+SECURITY_CENTRAL_ACCOUNT_ID = "140124849929"  # org-sagebase-securitycentral; GuardDuty delegated administrator
 
 # us-east-1 is the source of truth for the member list and for protection features.
 SOURCE_REGION = "us-east-1"
@@ -123,7 +123,7 @@ def select_regions(all_regions: Sequence[str], requested: Sequence[str] | None) 
     if unknown:
         raise GuardDutyOrgError(
             f"Not in guardDutyRegions in _tasks.yaml: {', '.join(unknown)}. "
-            "Add the region there and merge (so CI deploys the detector) first."
+            "Add the region there and merge (so organizations-infra CI deploys the detector) first."
         )
     return [r for r in all_regions if r in requested]
 
@@ -232,9 +232,13 @@ class Context:
             return None
         return getattr(client, operation)(**kwargs)
 
-    def report_unprocessed(self, response: dict | None, action: str) -> None:
+    def report_unprocessed(self, response: dict | None, action: str) -> set[str]:
+        """Warn about each account in UnprocessedAccounts and return their IDs."""
+        ids = set()
         for account in (response or {}).get("UnprocessedAccounts") or []:
             self.warn(f"{action}: {account['AccountId']} not processed: {account['Result']}")
+            ids.add(account["AccountId"])
+        return ids
 
 
 def check_account(session, expected_account_id: str, profile_hint: str) -> None:
@@ -364,15 +368,31 @@ def remove_region(security_session, management_session, region: str, ctx: Contex
 
         member_ids = list_member_ids(gd, detector, only_associated=False, enabled_only=False)
         ctx.out(f"Found {len(member_ids)} members in {region}.")
+        failed: set[str] = set()
         for batch in batches(member_ids):
+            # Each step only gets the accounts the previous step processed: disassociating an
+            # account whose suspension failed would leave its detector running unmanaged.
+            remaining = batch
             for operation, action in (
                 ("stop_monitoring_members", "StopMonitoringMembers"),
                 ("disassociate_members", "DisassociateMembers"),
                 ("delete_members", "DeleteMembers"),
             ):
-                ctx.out(f"  {action} for {len(batch)} accounts...")
-                response = ctx.mutate(gd, operation, region, DetectorId=detector, AccountIds=batch)
-                ctx.report_unprocessed(response, action)
+                if not remaining:
+                    break
+                ctx.out(f"  {action} for {len(remaining)} accounts...")
+                response = ctx.mutate(gd, operation, region, DetectorId=detector, AccountIds=remaining)
+                unprocessed = ctx.report_unprocessed(response, action)
+                failed |= unprocessed
+                remaining = [a for a in remaining if a not in unprocessed]
+
+        if failed:
+            ctx.warn(
+                f"{len(failed)} member account(s) in {region} were not fully removed; keeping "
+                "SecurityCentralAccount as the delegated administrator. Fix the errors above and re-run "
+                "remove-region before removing the region from guardDutyRegions."
+            )
+            return
 
     mgmt = management_session.client("guardduty", region_name=region)
     if admin_status(mgmt, SECURITY_CENTRAL_ACCOUNT_ID) is None:
@@ -382,8 +402,8 @@ def remove_region(security_session, management_session, region: str, ctx: Contex
         ctx.mutate(mgmt, "disable_organization_admin_account", region, AdminAccountId=SECURITY_CENTRAL_ACCOUNT_ID)
 
     ctx.out(
-        f"Next: remove {region} from guardDutyRegions in _tasks.yaml and merge, so CI deletes the "
-        "SecurityCentral detector stack there. Suspended member detectors remain in the member "
+        f"Next: remove {region} from guardDutyRegions in _tasks.yaml and merge, so organizations-infra CI "
+        "deletes the SecurityCentral detector stack there. Suspended member detectors remain in the member "
         "accounts (no GuardDuty charges); deleting those has to be done in each account."
     )
 
